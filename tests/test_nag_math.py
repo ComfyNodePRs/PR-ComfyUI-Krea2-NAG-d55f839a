@@ -7,7 +7,7 @@ import torch
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
-from nag_math import normalized_attention_guidance
+from nag_math import guide_attention_tail, normalized_attention_guidance
 
 
 def test_equations_7_to_10():
@@ -48,3 +48,19 @@ def test_mismatched_attention_shape_is_rejected():
         assert "shapes must match" in str(error)
     else:
         raise AssertionError("shape mismatch was not rejected")
+
+
+def test_edit_guidance_preserves_text_and_reference_prefix():
+    positive = torch.tensor([[[1.0], [2.0], [3.0], [4.0]]])
+    negative = torch.tensor([[[9.0], [8.0], [1.0], [2.0], [3.0]]])
+    result = guide_attention_tail(
+        positive,
+        negative,
+        positive_start=2,
+        negative_start=3,
+        phi=2.0,
+        tau=10.0,
+        alpha=1.0,
+    )
+    torch.testing.assert_close(result[:, :2], positive[:, :2])
+    assert not torch.equal(result[:, 2:], positive[:, 2:])

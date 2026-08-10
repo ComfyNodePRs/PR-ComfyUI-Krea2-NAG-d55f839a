@@ -31,4 +31,18 @@ The included workflow uses:
 
 Put the concept to suppress in the separate NAG negative input. Defaults: `phi=4.0`, `tau=2.5`, `alpha=0.25`.
 
-Krea2Edit/reference latents and regular CFG batches are not supported yet.
+## Krea2Edit
+
+Install [ComfyUI-Krea2Edit](https://github.com/lbouaraba/comfyui-krea2edit) v1.2.5 or newer, then use the combined `Krea2Edit Normalized Attention Guidance` node instead of stacking two model patches.
+
+Open [`workflows/Krea2Edit NAG - Raw FP8 Turbo.json`](workflows/Krea2Edit%20NAG%20-%20Raw%20FP8%20Turbo.json) and select a source image.
+
+Edit prompt: `Change the bird feathers to blue. Preserve the llama face and flying pose.`
+
+NAG negative: `brown feathers`
+
+| Krea2Edit baseline | Krea2Edit + NAG |
+| --- | --- |
+| ![Krea2Edit baseline](examples/krea2_edit_blue_baseline.png) | ![Krea2Edit with NAG](examples/krea2_edit_blue_nag.png) |
+
+Source-reference attention stays on the positive path. NAG is applied only to target image tokens, so reference identity and pose are preserved. Regular CFG batches are not supported; use CFG `1.0`.

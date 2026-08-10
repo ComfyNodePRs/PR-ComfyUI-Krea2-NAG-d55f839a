@@ -12,7 +12,7 @@ from comfy.ldm.flux.layers import timestep_embedding
 from comfy.ldm.flux.math import apply_rope
 from comfy.ldm.modules.attention import optimized_attention_masked
 
-from .nag_math import normalized_attention_guidance
+from .nag_math import guide_attention_tail, normalized_attention_guidance
 
 
 @dataclass(frozen=True)
@@ -42,7 +42,7 @@ def _nag_is_active(transformer_options: dict, state: Krea2NAGState) -> bool:
     return bool(torch.all((sigmas >= state.sigma_end) & (sigmas <= state.sigma_start)).item())
 
 
-def _raw_attention(attn, x, freqs, transformer_options):
+def _raw_attention(attn, x, freqs, transformer_options, mask=None):
     q = rearrange(attn.wq(x), "B L (H D) -> B H L D", H=attn.heads)
     k = rearrange(attn.wk(x), "B L (H D) -> B H L D", H=attn.kvheads)
     v = rearrange(attn.wv(x), "B L (H D) -> B H L D", H=attn.kvheads)
@@ -59,7 +59,7 @@ def _raw_attention(attn, x, freqs, transformer_options):
         k,
         v,
         attn.heads,
-        mask=None,
+        mask=mask,
         skip_reshape=True,
         transformer_options=transformer_options,
     )
@@ -119,6 +119,256 @@ def _nag_block(
     )
 
     return positive[:, :pos_len], negative_text, positive[:, pos_len:]
+
+
+def _nag_edit_block(
+    block,
+    positive_text,
+    negative_text,
+    image,
+    target_offset,
+    vec,
+    positive_freqs,
+    negative_freqs,
+    positive_mask,
+    negative_mask,
+    phi,
+    tau,
+    alpha,
+    transformer_options,
+):
+    """Krea2Edit block: preserve source attention and guide target tokens only."""
+    prescale, preshift, pregate, postscale, postshift, postgate = block.mod(vec)
+    positive_len = positive_text.shape[1]
+    negative_len = negative_text.shape[1]
+
+    positive = torch.cat((positive_text, image), dim=1)
+    negative = torch.cat((negative_text, image), dim=1)
+    positive_pre = (1 + prescale) * block.prenorm(positive) + preshift
+    negative_pre = (1 + prescale) * block.prenorm(negative) + preshift
+    positive_raw, positive_gate = _raw_attention(
+        block.attn, positive_pre, positive_freqs, transformer_options, positive_mask
+    )
+    negative_raw, negative_gate = _raw_attention(
+        block.attn, negative_pre, negative_freqs, transformer_options, negative_mask
+    )
+
+    positive_raw = guide_attention_tail(
+        positive_raw,
+        negative_raw,
+        positive_start=positive_len + target_offset,
+        negative_start=negative_len + target_offset,
+        phi=phi,
+        tau=tau,
+        alpha=alpha,
+    )
+    positive_attention = block.attn.wo(positive_raw * F.sigmoid(positive_gate))
+    negative_text_attention = block.attn.wo(
+        negative_raw[:, :negative_len] * F.sigmoid(negative_gate[:, :negative_len])
+    )
+
+    positive = positive + pregate * positive_attention
+    negative_text = negative_text + pregate * negative_text_attention
+    positive = positive + postgate * block.mlp(
+        (1 + postscale) * block.postnorm(positive) + postshift
+    )
+    negative_text = negative_text + postgate * block.mlp(
+        (1 + postscale) * block.postnorm(negative_text) + postshift
+    )
+    return positive[:, :positive_len], negative_text, positive[:, positive_len:]
+
+
+def krea2_edit_nag_forward(
+    model,
+    x,
+    timesteps,
+    context,
+    negative_context,
+    source_latent,
+    transformer_options,
+    edit_helpers,
+    phi,
+    tau,
+    alpha,
+    ref_boost=1.0,
+    ref_boost_a=1.0,
+    ref_boost_mask=None,
+    ref_native=False,
+    pos_mode="anchor",
+):
+    """Krea2Edit ``[text | references | target]`` forward with target-only NAG."""
+    patch = model.patch
+    temporal = x.ndim == 5
+    if temporal:
+        batch_5d, channels_5d, frames_5d, height_5d, width_5d = x.shape
+    x = edit_helpers._to_4d(x)
+    batch, _, original_height, original_width = x.shape
+
+    x = comfy.ldm.common_dit.pad_to_patch_size(
+        x, (patch, patch), padding_mode="replicate"
+    )
+    height, width = x.shape[-2:]
+    height_tokens, width_tokens = height // patch, width // patch
+
+    source_list = source_latent if isinstance(source_latent, (list, tuple)) else [source_latent]
+    sources = []
+    for source_item in source_list:
+        source = edit_helpers._to_4d(source_item).to(x.device, x.dtype)
+        if source.shape[0] != batch:
+            source = source[:1].expand(batch, *source.shape[1:])
+        if not ref_native and source.shape[-2:] != (height, width):
+            source = edit_helpers._fit_src(source, height, width).to(x.dtype)
+        sources.append(
+            comfy.ldm.common_dit.pad_to_patch_size(
+                source, (patch, patch), padding_mode="replicate"
+            )
+        )
+    source_grids = [
+        (source.shape[-2] // patch, source.shape[-1] // patch) for source in sources
+    ]
+
+    positive_context = model._unpack_context(context)
+    negative_context = model._unpack_context(
+        _repeat_batch(negative_context, batch).to(context)
+    )
+    target_image = model.first(
+        rearrange(
+            x,
+            "b c (h ph) (w pw) -> b (h w) (c ph pw)",
+            ph=patch,
+            pw=patch,
+        )
+    )
+    source_images = [
+        model.first(
+            rearrange(
+                source,
+                "b c (h ph) (w pw) -> b (h w) (c ph pw)",
+                ph=patch,
+                pw=patch,
+            )
+        )
+        for source in sources
+    ]
+
+    timestep = model.tmlp(
+        timestep_embedding(timesteps, model.tdim).unsqueeze(1).to(target_image.dtype)
+    )
+    timestep_vector = model.tproj(timestep)
+    positive_text = model.txtmlp(
+        model.txtfusion(positive_context, mask=None, transformer_options=transformer_options)
+    )
+    negative_text = model.txtmlp(
+        model.txtfusion(negative_context, mask=None, transformer_options=transformer_options)
+    )
+
+    positive_len = positive_text.shape[1]
+    negative_len = negative_text.shape[1]
+    source_lengths = [source.shape[1] for source in source_images]
+    source_len = sum(source_lengths)
+    target_len = target_image.shape[1]
+    image = torch.cat(source_images + [target_image], dim=1)
+    device = image.device
+
+    if pos_mode == "stride1" and ref_native:
+        reference_ids = [
+            edit_helpers._imgids_offset(
+                batch, index + 1, grid_h, grid_w, height_tokens, width_tokens, device
+            )
+            for index, (grid_h, grid_w) in enumerate(source_grids)
+        ]
+    else:
+        reference_ids = [
+            edit_helpers._imgids(batch, index + 1, grid_h, grid_w, device)
+            for index, (grid_h, grid_w) in enumerate(source_grids)
+        ]
+    target_ids = edit_helpers._imgids(
+        batch, 0, height_tokens, width_tokens, device
+    )
+    positive_ids = torch.cat(
+        [torch.zeros(batch, positive_len, 3, device=device, dtype=torch.float32)]
+        + reference_ids
+        + [target_ids],
+        dim=1,
+    )
+    negative_ids = torch.cat(
+        [torch.zeros(batch, negative_len, 3, device=device, dtype=torch.float32)]
+        + reference_ids
+        + [target_ids],
+        dim=1,
+    )
+    positive_freqs = model.pe_embedder(positive_ids)
+    negative_freqs = model.pe_embedder(negative_ids)
+
+    positive_mask = None
+    negative_mask = None
+    if ref_boost != 1.0 or ref_boost_a != 1.0:
+        boosts = [ref_boost_a] * (len(source_images) - 1) + [ref_boost]
+        positive_mask = edit_helpers._ref_attn_bias(
+            boosts,
+            ref_boost_mask,
+            positive_len,
+            source_lengths,
+            target_len,
+            source_grids,
+            image.device,
+            image.dtype,
+        )
+        negative_mask = edit_helpers._ref_attn_bias(
+            boosts,
+            ref_boost_mask,
+            negative_len,
+            source_lengths,
+            target_len,
+            source_grids,
+            image.device,
+            image.dtype,
+        )
+
+    transformer_options = transformer_options.copy()
+    transformer_options["total_blocks"] = len(model.blocks)
+    transformer_options["block_type"] = "single"
+    transformer_options["reference_image_num_tokens"] = source_lengths
+    transformer_options["img_slice"] = [
+        positive_len + source_len,
+        positive_len + source_len + target_len,
+    ]
+    for index, block in enumerate(model.blocks):
+        transformer_options["block_index"] = index
+        positive_text, negative_text, image = _nag_edit_block(
+            block,
+            positive_text,
+            negative_text,
+            image,
+            source_len,
+            timestep_vector,
+            positive_freqs,
+            negative_freqs,
+            positive_mask,
+            negative_mask,
+            phi,
+            tau,
+            alpha,
+            transformer_options,
+        )
+
+    combined = torch.cat((positive_text, image), dim=1)
+    final = model.last(combined, timestep)
+    output = final[:, positive_len + source_len:positive_len + source_len + target_len]
+    output = rearrange(
+        output,
+        "b (h w) (c ph pw) -> b c (h ph) (w pw)",
+        h=height_tokens,
+        w=width_tokens,
+        ph=patch,
+        pw=patch,
+        c=model.channels,
+    )[:, :, :original_height, :original_width]
+    if temporal:
+        output = output.reshape(
+            batch_5d, frames_5d, model.channels, original_height, original_width
+        ).movedim(1, 2)
+    return output
 
 
 def krea2_nag_forward(

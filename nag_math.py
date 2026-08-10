@@ -32,3 +32,25 @@ def normalized_attention_guidance(
     normalized = guided * (ratio.clamp_max(float(tau)) / ratio)
     refined = float(alpha) * normalized + (1.0 - float(alpha)) * z_pos
     return refined.to(dtype=dtype)
+
+
+def guide_attention_tail(
+    positive: torch.Tensor,
+    negative: torch.Tensor,
+    positive_start: int,
+    negative_start: int,
+    phi: float,
+    tau: float,
+    alpha: float,
+) -> torch.Tensor:
+    """Keep positive prefix tokens and apply NAG only to the matching tail.
+
+    Krea2Edit uses this to preserve ``[text | source references]`` attention
+    while guiding only the noisy target-image tokens.
+    """
+    positive_tail = positive[:, positive_start:]
+    negative_tail = negative[:, negative_start:]
+    guided_tail = normalized_attention_guidance(
+        positive_tail, negative_tail, phi=phi, tau=tau, alpha=alpha
+    )
+    return torch.cat((positive[:, :positive_start], guided_tail), dim=1)
