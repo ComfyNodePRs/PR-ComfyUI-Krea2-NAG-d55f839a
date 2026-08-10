@@ -1,0 +1,14 @@
+[project]
+name = "krea2-nag"
+version = "1.0.0"
+description = "Normalized Attention Guidance for Krea2 and Krea2Edit in ComfyUI."
+license = { file = "LICENSE" }
+dependencies = []
+
+[project.urls]
+Repository = "https://github.com/iljung1106/ComfyUI-Krea2-NAG"
+"Bug Tracker" = "https://github.com/iljung1106/ComfyUI-Krea2-NAG/issues"
+
+[tool.comfy]
+PublisherId = "iljung1106"
+DisplayName = "Krea2 NAG Negative Prompt"
