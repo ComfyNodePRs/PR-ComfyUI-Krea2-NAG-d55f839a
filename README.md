@@ -37,6 +37,11 @@ Install [ComfyUI-Krea2Edit](https://github.com/lbouaraba/comfyui-krea2edit) v1.2
 
 Open [`workflows/Krea2Edit NAG - Raw FP8 Turbo.json`](workflows/Krea2Edit%20NAG%20-%20Raw%20FP8%20Turbo.json) and select a source image.
 
+The workflow uses `Krea2 Edit (grounded encode)` for both the edit prompt and
+the NAG negative prompt, with the same source image connected to each. This
+matches Krea2Edit's Qwen3-VL image-grounded training path; stock
+`CLIPTextEncode` is not appropriate for Krea2Edit instructions.
+
 Edit prompt: `Change the bird feathers to blue. Preserve the llama face and flying pose.`
 
 NAG negative: `brown feathers`
