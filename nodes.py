@@ -1,11 +1,11 @@
 from __future__ import annotations
 
 from functools import partial
-import importlib
 
 import comfy.patcher_extension
 from comfy.ldm.krea2.model import SingleStreamDiT
 
+from .krea2edit_integration import resolve_krea2edit_helpers
 from .krea2_nag import (
     Krea2NAGState,
     _nag_is_active,
@@ -167,12 +167,9 @@ class Krea2EditNormalizedAttentionGuidance:
         state = _make_state(
             nag_negative, phi, tau, alpha, sigma_start, sigma_end
         )
-        try:
-            edit_helpers = importlib.import_module("custom_nodes.ComfyUI-Krea2Edit")
-        except ImportError as error:
-            raise RuntimeError(
-                "ComfyUI-Krea2Edit v1.2.5 or newer is required for Krea2Edit NAG."
-            ) from error
+        import nodes as comfy_nodes
+
+        edit_helpers = resolve_krea2edit_helpers(comfy_nodes.NODE_CLASS_MAPPINGS)
 
         patched = model.clone()
         source_samples = model.model.process_latent_in(source_latent["samples"])

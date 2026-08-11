@@ -1,6 +1,6 @@
 [project]
 name = "krea2-nag"
-version = "1.0.0"
+version = "1.0.1"
 description = "Normalized Attention Guidance for Krea2 and Krea2Edit in ComfyUI."
 license = { file = "LICENSE" }
 dependencies = []
